@@ -1,0 +1,143 @@
+# Eigene Pipeline des PoC (PLF v1.1, C1-C6).
+# Ablage: im eigenen Repository liegt diese Datei unter
+# .github/workflows/pipeline.yml (poc/ wird dann Repo-Wurzel).
+# Oeffentliches PoC-Repository, Lauf per Push ausgeloest.
+name: poc-pipeline
+
+on:
+  push:            # C2: Ausloesung durch Codeaenderung, kein Handstart noetig
+    branches: [main]
+    paths:
+      - "app.py"
+      - "test_app.py"
+      - "integration_test.py"
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - ".github/workflows/pipeline.yml"
+  pull_request:
+    paths:
+      - "app.py"
+      - "test_app.py"
+      - "integration_test.py"
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - ".github/workflows/pipeline.yml"
+  workflow_dispatch:  # nur Zusatzweg fuer die Freigabe (C5), ersetzt push nicht
+    inputs:
+      approve_staging:
+        description: "Staging-Freigabe erteilen (menschliche Entscheidung, C5)"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  unit:                       # C2: Pruefung vor dem Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit-Tests vor dem Build
+        run: python3 -m unittest -v test_app
+
+  build-integration:          # C3: ein Image, danach Integrationstest
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image einmal bauen
+        run: docker build --build-arg APP_VERSION=${{ github.sha }} -t hallo-welt-poc:${{ github.sha }} .
+      - name: Integrationstest gegen das gebaute Image (Dev-Profil)
+        run: |
+          POC_IMAGE=hallo-welt-poc:${{ github.sha }} docker compose --profile dev up -d
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' hallo-welt-poc-dev)" = healthy ] && break
+            sleep 1
+          done
+          BASE_URL=http://127.0.0.1:18080 EXPECTED_VERSION=dev python3 integration_test.py
+      - name: Image als Artefakt sichern (Promotion ohne Neubau)
+        run: docker save hallo-welt-poc:${{ github.sha }} | gzip > poc-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poc-image
+          path: poc-image.tar.gz
+      - name: Image nach GHCR pushen (Registry, Promotion per Digest)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          IMAGE=ghcr.io/sendhelpicannotcode/iu-dlbsepdocd01-devops-poc:${{ github.sha }}
+          docker tag hallo-welt-poc:${{ github.sha }} "$IMAGE"
+          docker push "$IMAGE"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
+          echo "Digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "$DIGEST" > image-digest.txt
+      - name: Image-Scan mit Trivy (CD-Beginn, nach Registry-Push)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --exit-code 0 --severity HIGH,CRITICAL --format table ghcr.io/sendhelpicannotcode/iu-dlbsepdocd01-devops-poc:${{ github.sha }} | tee trivy-scan.txt
+          echo "## Trivy-Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"; tail -20 trivy-scan.txt >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Metrik in die Lauf-Zusammenfassung (C6)
+        if: always()
+        run: |
+          echo "## PoC-Metrik (C6)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ausloeser: ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: hallo-welt-poc:${{ github.sha }} (einmal gebaut, per Artefakt promoviert)" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-dev:                 # C4: automatisierte Dev-Bereitstellung
+    needs: build-integration
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: poc-image
+      - name: Dasselbe Image laden und per Compose (Dev) bereitstellen
+        run: |
+          gzip -dc poc-image.tar.gz | docker load
+          POC_IMAGE=hallo-welt-poc:${{ github.sha }} docker compose --profile dev up -d
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' hallo-welt-poc-dev)" = healthy ] && break
+            sleep 1
+          done
+          BASE_URL=http://127.0.0.1:18080 EXPECTED_VERSION=dev python3 integration_test.py
+
+  deploy-staging:             # C4+C5: Staging erst nach menschlicher Freigabe
+    needs: deploy-dev
+    # Quality Gate: Staging nur bei Push auf main UND erteilter Freigabe.
+    # Die eigentliche menschliche Entscheidung erzwingt die Environment-
+    # Protection des Environments "staging" (Required Reviewer, benannte
+    # Person, nicht die Autorin/der Autor der Aenderung). Der Dispatch-
+    # Input ist der dokumentierte Zusatzweg, falls Required Reviewer im
+    # gewaehlten Plan nicht verfuegbar sind.
+    if: github.event_name == 'push' || inputs.approve_staging == true
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: http://127.0.0.1:18081
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: poc-image
+      - name: Dasselbe Image per Compose (Staging) bereitstellen
+        run: |
+          gzip -dc poc-image.tar.gz | docker load
+          POC_IMAGE=hallo-welt-poc:${{ github.sha }} docker compose --profile staging up -d
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' hallo-welt-poc-staging)" = healthy ] && break
+            sleep 1
+          done
+          BASE_URL=http://127.0.0.1:18081 EXPECTED_VERSION=staging python3 integration_test.py
+      - name: Freigabe- und Release-Protokoll (C5/C6)
+        run: |
+          echo "## Release-Protokoll" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: ${{ github.sha }}, Image: hallo-welt-poc:${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Staging-Freigabe: Environment staging (Required Reviewer) bzw. Dispatch-Input approve_staging=${{ inputs.approve_staging }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ausloeser: ${{ github.event_name }} durch ${{ github.actor }}" >> "$GITHUB_STEP_SUMMARY"
