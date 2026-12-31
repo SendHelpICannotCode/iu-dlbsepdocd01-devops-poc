@@ -1,0 +1,22 @@
+# Lokaler PoC (C4): ein Dienst, zwei Umgebungen als Compose-Profile.
+# Dev und Staging nutzen dasselbe Image; nur Umgebungsvariablen und
+# Loopback-Port unterscheiden sich. Kein Registry-Push.
+services:
+  app-dev:
+    image: ${POC_IMAGE:-hallo-welt-poc:v1}
+    container_name: hallo-welt-poc-dev
+    profiles: ["dev"]
+    environment:
+      APP_VERSION: dev
+    ports:
+      - "127.0.0.1:18080:8080"
+    restart: "no"
+  app-staging:
+    image: ${POC_IMAGE:-hallo-welt-poc:v1}
+    container_name: hallo-welt-poc-staging
+    profiles: ["staging"]
+    environment:
+      APP_VERSION: staging
+    ports:
+      - "127.0.0.1:18081:8080"
+    restart: "no"
